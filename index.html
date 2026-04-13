@@ -1,1 +1,501 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, collection, doc, setDoc, getDoc, onSnapshot, query } from 'firebase/firestore';
 
+// --- KONFIGURASI FIREBASE ---
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'magik-sifir-v6-master';
+
+// --- URL APPS SCRIPT ANDA ---
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzycuA1Mcd7scgx8xToRYxzGgrWltGM6MbYehwr3OdT36TvUSI9HqvInvta97cCxMxTbg/exec";
+
+const bgImages = {
+  default: "https://iili.io/qlQ1J6b.jpg",
+  sifir1_3: "https://iili.io/qlZ7nLJ.png",
+  sifir4_6: "https://iili.io/qlZ1whP.png",
+  sifir7_9: "https://iili.io/qlZVlAx.png",
+  sifir10_12: "https://iili.io/qlZjn07.png"
+};
+
+const MainLayout = ({ children, bg }) => (
+  <div 
+    className="min-h-screen bg-cover bg-center bg-fixed relative flex flex-col items-center select-none overflow-x-hidden transition-all duration-1000"
+    style={{ backgroundImage: `url('${bg}')` }}
+  >
+    <div className="absolute inset-0 bg-black/30 backdrop-blur-[1px]"></div>
+    <div className="z-10 w-full max-w-md flex-1 flex flex-col p-4 relative">
+      {children}
+    </div>
+  </div>
+);
+
+const App = () => {
+  const [user, setUser] = useState({ email: '', name: '', gender: 'girl', age: '', state: '' });
+  const [fbUser, setFbUser] = useState(null);
+  const [isLoading, setIsLoading] = useState(true);
+  const [view, setView] = useState('welcome'); 
+  const [level, setLevel] = useState(1);
+  const [exp, setExp] = useState(0);
+  const [totalExp, setTotalExp] = useState(0);
+  const [claimedRewards, setClaimedRewards] = useState([]);
+  const [mastery, setMastery] = useState({}); 
+  const [currentSifir, setCurrentSifir] = useState(1);
+  const [step, setStep] = useState(1);
+  const [question, setQuestion] = useState({ a: 0, b: 0 });
+  const [userInput, setUserInput] = useState('');
+  const [feedback, setFeedback] = useState('');
+  const [timer, setTimer] = useState(0);
+  const [isTimerRunning, setIsTimerRunning] = useState(false);
+  const [leaderboard, setLeaderboard] = useState([]);
+
+  const states = ["Johor", "Kedah", "Kelantan", "Melaka", "Negeri Sembilan", "Pahang", "Perak", "Perlis", "Pulau Pinang", "Sabah", "Sarawak", "Selangor", "Terengganu", "Kuala Lumpur", "Labuan", "Putrajaya"];
+
+  const missions = useMemo(() => [
+    { range: [1, 10], label: "Permulaan Magik", sifir: [1, 2, 5, 10], display: "1, 2, 5, 10" },
+    { range: [11, 25], label: "Cabaran Bintang", sifir: [3, 4], display: "3, 4" },
+    { range: [26, 50], label: "Hutan Sifir", sifir: [6, 7], display: "6, 7" },
+    { range: [51, 80], label: "Gunung Berlian", sifir: [8, 9], display: "8, 9" },
+    { range: [81, 100], label: "Ratu Sifir", sifir: [11, 12], display: "11, 12 & Campuran" }
+  ], []);
+
+  const currentMission = useMemo(() => {
+    return missions.find(m => level >= m.range[0] && level <= m.range[1]) || missions[missions.length - 1];
+  }, [level, missions]);
+
+  const XP_PER_LEVEL = 40; 
+  const MASTERY_LIMIT_PER_SIFIR = 15; 
+
+  const activeBg = useMemo(() => {
+    if (view === 'pattern' || view === 'challenge') {
+      if (currentSifir >= 1 && currentSifir <= 3) return bgImages.sifir1_3;
+      if (currentSifir >= 4 && currentSifir <= 6) return bgImages.sifir4_6;
+      if (currentSifir >= 7 && currentSifir <= 9) return bgImages.sifir7_9;
+      if (currentSifir >= 10 && currentSifir <= 12) return bgImages.sifir10_12;
+    }
+    return bgImages.default;
+  }, [view, currentSifir]);
+
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (err) { console.error("Auth Fail", err); }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setFbUser(u);
+      setIsLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!fbUser) return;
+    const q = collection(db, 'artifacts', appId, 'public', 'data', 'leaderboard');
+    const unsub = onSnapshot(q, (snapshot) => {
+      const data = snapshot.docs.map(doc => doc.data());
+      setLeaderboard(data.sort((a, b) => (b.level - a.level) || (b.totalExp - a.totalExp)));
+    }, (err) => console.error("Firestore Err", err));
+    return () => unsub();
+  }, [fbUser]);
+
+  const syncProgress = async (newLvl, newTotalExp, newRewards = null, newMastery = null) => {
+    if (!fbUser || !user.email) return;
+    
+    const finalLvl = newLvl !== null ? newLvl : level;
+    const finalExp = newTotalExp !== null ? newTotalExp : totalExp;
+    const finalRewards = newRewards !== null ? newRewards : claimedRewards;
+    const finalMastery = newMastery !== null ? newMastery : mastery;
+
+    const dataToSync = {
+      email: user.email,
+      name: user.name,
+      gender: user.gender,
+      age: user.age,
+      state: user.state,
+      level: finalLvl,
+      totalExp: finalExp,
+      claimedRewards: finalRewards,
+      mastery: finalMastery,
+      lastUpdated: Date.now()
+    };
+
+    // 1. Simpan ke Firestore
+    try {
+      const sanitizedEmail = user.email.toLowerCase().replace(/[^a-z0-9]/g, "_");
+      const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'leaderboard', sanitizedEmail);
+      await setDoc(userRef, dataToSync, { merge: true });
+    } catch (err) { console.error("Firestore Sync Err", err); }
+
+    // 2. Simpan ke Apps Script (Hantar sebagai text/plain untuk bypass ralat CORS)
+    if (APPS_SCRIPT_URL) {
+      fetch(APPS_SCRIPT_URL, {
+        method: 'POST',
+        mode: 'no-cors', 
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify(dataToSync)
+      }).catch(err => console.error("Apps Script Send Err", err));
+    }
+  };
+
+  const handleLogin = async () => {
+    if (!user.email || !user.email.includes('@')) {
+      setFeedback("⚠️ Masukkan e-mel yang sah.");
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const sanitizedEmail = user.email.toLowerCase().replace(/[^a-z0-9]/g, "_");
+      const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'leaderboard', sanitizedEmail);
+      const docSnap = await getDoc(userRef);
+      if (docSnap.exists()) {
+        const data = docSnap.data();
+        setUser({ ...data });
+        setLevel(data.level || 1);
+        setTotalExp(data.totalExp || 0);
+        setClaimedRewards(data.claimedRewards || []);
+        setMastery(data.mastery || {});
+        setView('menu');
+      } else {
+        setView('setup');
+      }
+    } catch (err) { console.error(err); }
+    finally { setIsLoading(false); }
+  };
+
+  const startChallenge = (n) => {
+    const randomMultiplier = Math.floor(Math.random() * 12) + 1;
+    const flip = Math.random() > 0.5;
+    setQuestion(flip ? { a: randomMultiplier, b: n } : { a: n, b: randomMultiplier });
+    setUserInput('');
+    setFeedback('');
+    setTimer(0);
+    setIsTimerRunning(true);
+    setView('challenge');
+  };
+
+  const checkAnswer = () => {
+    if (!userInput) return;
+    const ans = parseInt(userInput);
+    const correct = question.a * question.b;
+    setIsTimerRunning(false);
+
+    if (ans === correct) {
+      const isInMission = currentMission.sifir.includes(currentSifir);
+      const currentMasteryCount = mastery[currentSifir] || 0;
+      const isMaxedOut = currentMasteryCount >= MASTERY_LIMIT_PER_SIFIR;
+
+      let bonus = 0;
+      if (isMaxedOut) {
+        setFeedback("✅ Sifir ini sudah MAX. Tukar sifir lain!");
+        bonus = 0;
+      } else if (isInMission) {
+        bonus = (timer < 5 && (currentSifir !== 1 && currentSifir !== 10 || level <= 10)) ? 2 : 1;
+        setFeedback(bonus === 2 ? "⚡ PANTAS! +2 XP" : "✅ Betul! +1 XP");
+      } else {
+        bonus = 0.5;
+        setFeedback("✅ Betul! (+0.5 XP)");
+      }
+
+      const newMastery = { ...mastery, [currentSifir]: currentMasteryCount + 1 };
+      setMastery(newMastery);
+      setExp(prev => prev + bonus);
+      const nextTotal = totalExp + bonus;
+      setTotalExp(nextTotal);
+      syncProgress(level, nextTotal, null, newMastery);
+      
+      if (bonus > 0) setTimeout(() => startChallenge(currentSifir), 1200);
+      else setTimeout(() => setView('menu'), 2000);
+    } else {
+      setFeedback(`❌ Salah! Jawapan: ${correct}`);
+      setTimeout(() => { setFeedback(''); setUserInput(''); setIsTimerRunning(true); }, 2000);
+    }
+  };
+
+  useEffect(() => {
+    if (exp >= XP_PER_LEVEL) {
+      const missionSifirs = currentMission.sifir;
+      const tablesMastered = missionSifirs.filter(s => (mastery[s] || 0) >= 5);
+      const isPhaseBoundary = [10, 25, 50, 80].includes(level);
+      
+      if (isPhaseBoundary && tablesMastered.length < missionSifirs.length) {
+        setFeedback("🛑 AWAS! Kuasai SEMUA sifir misi untuk naik tahap!");
+        setExp(XP_PER_LEVEL - 2); 
+        return;
+      }
+      const nextLvl = Math.min(100, level + 1);
+      setLevel(nextLvl);
+      setExp(0);
+      syncProgress(nextLvl, totalExp);
+    }
+  }, [exp, level, mastery, currentMission]);
+
+  useEffect(() => {
+    let interval;
+    if (isTimerRunning) interval = setInterval(() => setTimer(t => t + 0.1), 100);
+    return () => clearInterval(interval);
+  }, [isTimerRunning]);
+
+  const rewardsList = useMemo(() => {
+    const list = [];
+    const pool = [
+      { text: "Upah Duit RM0.20", icon: "💰" },
+      { text: "Minit iPad: +10 minit", icon: "📱" },
+      { text: "Pilih Menu Masakan Rumah", icon: "🍳" },
+      { text: "Aktiviti Bersama", icon: "🧩" },
+      { text: "Bebas Tugasan Rumah 1 Hari", icon: "🧹" },
+      { text: "Pilih Movie Malam Ini", icon: "🎬" }
+    ];
+    for (let i = 1; i <= 100; i++) {
+      if (i === 100) list.push({ id: i, text: "HADIAH UTAMA (Pilihan Bawah RM50!)", icon: "🏆" });
+      else if (i % 10 === 0) list.push({ id: i, text: "Hadiah Pilihan Sendiri (Bawah RM10)", icon: "🎁" });
+      else if (i % 5 === 0) list.push({ id: i, text: "Makan Luar / KFC", icon: "🍕" });
+      else list.push({ id: i, ...pool[i % pool.length] });
+    }
+    return list;
+  }, []);
+
+  const theme = {
+    primary: user.gender === 'boy' ? "bg-blue-600" : "bg-pink-500",
+    secondary: user.gender === 'boy' ? "bg-blue-50/90" : "bg-pink-50/90",
+    text: user.gender === 'boy' ? "text-blue-600" : "text-pink-500",
+    accent: user.gender === 'boy' ? "bg-emerald-500" : "bg-purple-500"
+  };
+
+  if (isLoading) return (
+    <div className="min-h-screen bg-white flex flex-col items-center justify-center p-6 text-center">
+      <div className="w-12 h-12 border-4 border-purple-200 border-t-purple-600 rounded-full animate-spin mb-4"></div>
+      <p className="text-purple-600 font-black animate-pulse uppercase text-xs">Memproses Data...</p>
+    </div>
+  );
+
+  return (
+    <MainLayout bg={activeBg}>
+      
+      {view === 'welcome' && (
+        <div className="bg-white/95 p-8 rounded-[40px] shadow-2xl border-8 border-white w-full text-center animate-in zoom-in my-auto">
+          <div className="text-6xl mb-4 animate-bounce">✨🧮✨</div>
+          <h1 className="text-3xl font-black text-gray-800 mb-1 tracking-tighter leading-none">Magik Sifir</h1>
+          <p className="text-purple-600 font-black text-xs mb-6 uppercase tracking-widest leading-none">Master Quest Edition</p>
+          <div className="space-y-3">
+            <input 
+              type="email" 
+              className="w-full p-4 rounded-2xl bg-gray-50 border-4 border-transparent focus:border-purple-200 outline-none font-bold text-center text-gray-700" 
+              placeholder="Masukkan E-mel..." 
+              value={user.email} 
+              onChange={e => setUser(prev => ({ ...prev, email: e.target.value }))} 
+            />
+            <button onClick={handleLogin} className="w-full bg-gradient-to-r from-blue-600 to-purple-600 text-white py-5 rounded-3xl font-black text-lg shadow-xl active:scale-95 transition-all">MASUK MISI 🚀</button>
+          </div>
+          {feedback && <p className="mt-3 text-red-500 text-xs font-bold">{feedback}</p>}
+          <button onClick={() => setView('dashboard')} className="w-full mt-6 bg-white text-purple-600 border-4 border-purple-100 py-3 rounded-2xl font-black text-xs hover:bg-purple-50 flex items-center justify-center gap-2">📊 PAPAN PENDAHULU</button>
+        </div>
+      )}
+
+      {view === 'setup' && (
+        <div className="bg-white/95 p-8 rounded-[40px] shadow-xl border-4 border-white w-full space-y-4 text-center animate-in zoom-in my-auto">
+          <h2 className="text-2xl font-black text-gray-800 tracking-tighter leading-none mb-2">Daftar Pahlawan Baru 👤</h2>
+          <p className="text-[10px] font-black text-purple-500 uppercase">ID: {user.email}</p>
+          <input className="w-full p-4 rounded-2xl bg-gray-50 border-4 border-transparent focus:border-purple-200 outline-none font-black text-lg text-purple-600" placeholder="Nama..." value={user.name} onChange={e => setUser(prev => ({...prev, name: e.target.value}))} />
+          <div className="flex gap-4">
+            <input type="number" className="w-24 p-4 rounded-2xl bg-gray-50 border-4 border-transparent focus:border-purple-200 outline-none font-black text-center text-lg" placeholder="Umur" value={user.age} onChange={e => setUser(prev => ({...prev, age: e.target.value}))} />
+            <div className="flex-1 flex gap-2">
+              <button onClick={() => setUser(prev => ({...prev, gender: 'boy'}))} className={`flex-1 rounded-2xl border-4 font-black ${user.gender === 'boy' ? 'border-blue-500 bg-blue-50 text-blue-600' : 'border-gray-50 text-gray-300'}`}>👦</button>
+              <button onClick={() => setUser(prev => ({...prev, gender: 'girl'}))} className={`flex-1 rounded-2xl border-4 font-black ${user.gender === 'girl' ? 'border-pink-500 bg-pink-50 text-pink-500' : 'border-gray-50 text-gray-300'}`}>👧</button>
+            </div>
+          </div>
+          <select className="w-full p-4 rounded-2xl bg-gray-50 border-4 border-transparent focus:border-purple-200 outline-none font-black text-gray-700" value={user.state} onChange={e => setUser(prev => ({...prev, state: e.target.value}))}>
+            <option value="">Pilih Negeri</option>
+            {states.map(s => <option key={s} value={s}>{s}</option>)}
+          </select>
+          <div className="p-3 bg-yellow-50 rounded-2xl border-2 border-yellow-100 text-[9px] font-bold text-yellow-700 leading-tight">
+            ⚠️ Maklumat anda direkodkan untuk pemantauan prestasi matematik.
+          </div>
+          <button disabled={!user.name || !user.age || !user.state} onClick={() => { syncProgress(1, 0); setView('menu'); }} className={`w-full py-5 rounded-[30px] font-black text-white text-lg shadow-xl ${!user.name || !user.age || !user.state ? 'bg-gray-300' : 'bg-gradient-to-r from-blue-600 to-purple-600'}`}>SETUJU & MULA ✨</button>
+        </div>
+      )}
+
+      {view === 'dashboard' && (
+        <div className="w-full animate-in zoom-in h-full flex flex-col my-auto">
+          <div className="flex items-center justify-between w-full mb-4 px-2">
+            <button onClick={() => setView(user.name ? 'menu' : 'welcome')} className="bg-white p-3 rounded-full shadow-md text-indigo-600">⬅️</button>
+            <h2 className="text-xl font-black text-white uppercase tracking-tighter">Papan Master Global</h2>
+            <div className="w-10"></div>
+          </div>
+          <div className="w-full bg-white rounded-[35px] shadow-xl overflow-hidden border-4 border-white mb-6">
+            <div className="max-h-[60vh] overflow-y-auto scrollbar-hide text-gray-800">
+              <table className="w-full text-left border-collapse">
+                  <thead className="bg-indigo-600 text-white text-[10px] font-black uppercase sticky top-0">
+                  <tr>
+                      <th className="p-4">Rank</th>
+                      <th className="p-4">Nama</th>
+                      <th className="p-4 text-right">Tahap</th>
+                  </tr>
+                  </thead>
+                  <tbody className="divide-y divide-indigo-50">
+                  {leaderboard.map((player, idx) => (
+                      <tr key={player.email || idx} className={player.email === user.email ? 'bg-yellow-50' : ''}>
+                      <td className="p-4 font-black text-xs">{idx + 1}</td>
+                      <td className="p-4">
+                          <div className="flex flex-col">
+                          <span className="font-black text-xs leading-none">{player.name}</span>
+                          <span className="text-[9px] font-bold text-gray-400 uppercase">{player.gender === 'boy' ? '👦' : '👧'} {player.state}</span>
+                          </div>
+                      </td>
+                      <td className="p-4 text-right font-black text-indigo-600 text-sm">Lvl {player.level}</td>
+                      </tr>
+                  ))}
+                  </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {(['menu', 'pattern', 'challenge', 'rewards'].includes(view)) && (
+        <div className="w-full flex-1 flex flex-col animate-in fade-in">
+          <div className="z-20 w-full bg-white/95 backdrop-blur-md rounded-3xl p-4 shadow-md border-b-4 border-gray-100 mb-4 sticky top-0">
+            <div className="flex justify-between items-center mb-2">
+              <div className="flex items-center gap-3">
+                <button onClick={() => setView('menu')} className={`w-12 h-12 rounded-full flex items-center justify-center text-2xl shadow-inner ${theme.secondary}`}>
+                  {user.gender === 'boy' ? '🛡️' : '👸'}
+                </button>
+                <div>
+                  <p className="text-[8px] font-black text-gray-400 uppercase leading-none mb-1 truncate max-w-[100px]">{user.name}</p>
+                  <p className={`text-lg font-black leading-none ${theme.text}`}>Tahap {level}</p>
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <button onClick={() => setView('dashboard')} className="bg-gray-100 hover:bg-gray-200 p-2 rounded-xl text-xl">📊</button>
+                <button onClick={() => setView('rewards')} className="bg-gray-100 hover:bg-gray-200 p-2 rounded-xl text-xl">🎁</button>
+              </div>
+            </div>
+            <div className="h-4 w-full bg-gray-100 rounded-full overflow-hidden shadow-inner relative">
+              <div className={`h-full ${theme.primary} transition-all duration-700`} style={{ width: `${(exp / XP_PER_LEVEL) * 100}%` }}></div>
+              <p className="absolute inset-0 flex items-center justify-center text-[8px] font-black text-white mix-blend-difference">
+                {exp.toFixed(1)} / {XP_PER_LEVEL} XP
+              </p>
+            </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto scrollbar-hide pb-20">
+            {view === 'menu' && (
+              <div className="space-y-4">
+                <div className="bg-white/95 p-5 rounded-3xl shadow-sm border-2 border-white text-center">
+                    <p className="text-[10px] font-black text-gray-400 uppercase mb-1">Misi Aktif</p>
+                    <p className="font-black text-gray-800 text-lg leading-tight mb-1">{currentMission.label}</p>
+                    <p className="text-[10px] text-purple-600 font-black uppercase italic">Kumpul XP Sifir: {currentMission.display}</p>
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(n => {
+                    const mCount = mastery[n] || 0;
+                    const isMax = mCount >= MASTERY_LIMIT_PER_SIFIR;
+                    const isActive = currentMission.sifir.includes(n);
+                    return (
+                      <button 
+                        key={n} 
+                        onClick={() => { setCurrentSifir(n); setStep(1); setView('pattern'); }} 
+                        className={`bg-white/95 p-4 rounded-[30px] shadow-sm border-4 ${isActive ? 'border-purple-200 ring-2 ring-purple-100 animate-pulse' : 'border-transparent'} flex flex-col items-center relative transition-all active:scale-90`}
+                      >
+                        <span className="text-[10px] font-black text-gray-300 uppercase mb-1 leading-none">Sifir</span>
+                        <span className={`text-3xl font-black ${theme.text} ${isMax ? 'opacity-20' : ''}`}>{n}</span>
+                        <div className="flex gap-0.5 mt-2">
+                            {[...Array(5)].map((_, i) => (
+                              <div key={i} className={`w-1.5 h-1.5 rounded-full ${mCount > (i*3) ? 'bg-yellow-400' : 'bg-gray-100'}`}></div>
+                            ))}
+                        </div>
+                        {isMax && <div className="absolute inset-0 bg-white/60 flex items-center justify-center rounded-[30px] font-black text-green-600 text-[10px] uppercase">MAX ✅</div>}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button onClick={() => setView('welcome')} className="w-full py-4 text-white font-black text-[10px] uppercase tracking-widest bg-black/20 rounded-2xl">Log Keluar</button>
+              </div>
+            )}
+
+            {view === 'pattern' && (
+              <div className="bg-white/95 rounded-[40px] p-8 shadow-xl text-center animate-in border-4 border-white my-auto">
+                <p className={`font-black text-xs mb-4 uppercase tracking-widest ${theme.text}`}>Belajar Sifir {currentSifir}</p>
+                <div className="text-6xl font-black text-gray-800 my-12 drop-shadow-sm">
+                  {currentSifir} x {step} = <span className={theme.text}>{currentSifir * step}</span>
+                </div>
+                <div className="flex gap-4">
+                  <button onClick={() => setStep(p => Math.max(1, p - 1))} className="flex-1 bg-gray-100 py-6 rounded-[25px] text-3xl active:scale-90" disabled={step === 1}>⬅️</button>
+                  <button onClick={() => { if (step < 12) setStep(p => p + 1); else startChallenge(currentSifir); }} className={`flex-[2] text-white py-6 rounded-[25px] font-black text-2xl shadow-xl ${theme.accent}`}>
+                    {step < 12 ? "LAGI ✨" : "UJI 🔥"}
+                  </button>
+                </div>
+                <button onClick={() => setView('menu')} className="mt-8 text-gray-400 font-black text-xs uppercase underline">Menu</button>
+              </div>
+            )}
+
+            {view === 'challenge' && (
+              <div className="bg-white/95 rounded-[40px] p-6 shadow-xl text-center animate-in border-4 border-white my-auto">
+                <div className="flex justify-between items-center mb-6">
+                  <span className={`text-[10px] font-black uppercase tracking-widest ${theme.text}`}>Misi Sifir {currentSifir}</span>
+                  <div className="bg-gray-100 px-4 py-1.5 rounded-full font-mono text-sm text-gray-500 font-black">{timer.toFixed(1)}s</div>
+                </div>
+                <div className="text-6xl font-black text-gray-800 mb-6 mt-4 tracking-tighter">
+                  {question.a} x {question.b} = <span className={`${theme.text} underline underline-offset-8 decoration-purple-100`}>{userInput || "?"}</span>
+                </div>
+                <div className="h-10 text-sm font-black mb-6 flex items-center justify-center text-center">
+                  <span className={feedback.includes('Salah') || feedback.includes('🛑') ? 'text-red-500' : 'text-green-500 animate-bounce'}>{feedback}</span>
+                </div>
+                <div className="grid grid-cols-3 gap-3 w-full max-w-[320px] mx-auto touch-manipulation">
+                  {[1, 2, 3, 4, 5, 6, 7, 8, 9].map(num => (
+                    <button key={num} onClick={() => userInput.length < 3 && setUserInput(v => v + num)} className="bg-gray-50 py-5 rounded-2xl text-4xl font-black border-b-8 border-gray-200 active:translate-y-2 active:border-b-0 flex items-center justify-center">{num}</button>
+                  ))}
+                  <button onClick={() => setUserInput('')} className="bg-gray-100 py-5 rounded-2xl font-black text-gray-400">❌</button>
+                  <button onClick={() => userInput.length < 3 && setUserInput(v => v + '0')} className="bg-gray-50 py-5 rounded-2xl text-4xl font-black flex items-center justify-center">0</button>
+                  <button onClick={checkAnswer} className={`text-white py-5 rounded-2xl text-2xl font-black border-b-8 border-green-700 active:translate-y-2 active:border-b-0 ${theme.accent}`}>OK</button>
+                </div>
+                <button onClick={() => setView('menu')} className="mt-6 text-gray-400 font-black text-xs uppercase underline">Berhenti</button>
+              </div>
+            )}
+
+            {view === 'rewards' && (
+              <div className="bg-white/95 rounded-[40px] p-6 shadow-xl h-[75vh] flex flex-col animate-in border-4 border-white my-auto">
+                <h2 className={`text-2xl font-black uppercase mb-6 tracking-tighter ${theme.text} text-center`}>🎁 Buku Hadiah</h2>
+                <div className="flex-1 overflow-y-auto space-y-3 pr-1 scrollbar-hide pb-4">
+                  {rewardsList.map(r => (
+                    <div key={r.id} className={`p-4 rounded-[30px] border-4 flex items-center justify-between transition-all ${level >= r.id ? 'bg-white border-green-100 shadow-md' : 'bg-gray-50 border-gray-100 opacity-50'}`}>
+                      <div className="flex items-center gap-4">
+                        <span className="text-3xl">{level >= r.id ? r.icon : '🔒'}</span>
+                        <div className="text-left">
+                          <p className="text-[10px] font-black text-gray-400 uppercase leading-none mb-1">Tahap {r.id}</p>
+                          <p className={`text-sm font-black leading-tight text-gray-800`}>{r.text}</p>
+                          {claimedRewards.includes(r.id) && <p className="text-[9px] text-green-500 font-black mt-1 uppercase tracking-widest">Ditebus ✅</p>}
+                        </div>
+                      </div>
+                      {level >= r.id && (
+                        <button onClick={() => {
+                          const nextR = claimedRewards.includes(r.id) ? claimedRewards.filter(x => x!==r.id) : [...claimedRewards, r.id];
+                          setClaimedRewards(nextR);
+                          syncProgress(level, totalExp, nextR);
+                        }} className={`text-[10px] font-black px-4 py-2 rounded-full shadow-md transition-all active:scale-90 ${claimedRewards.includes(r.id) ? 'bg-red-50 text-red-500 border-2 border-red-100' : 'bg-green-500 text-white'}`}>
+                          {claimedRewards.includes(r.id) ? 'BATAL' : 'TUNTUT'}
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <button onClick={() => setView('menu')} className="mt-4 bg-gray-100 py-3 rounded-2xl font-black text-gray-400 uppercase tracking-widest">Tutup</button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </MainLayout>
+  );
+};
+
+export default App;
